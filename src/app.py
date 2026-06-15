@@ -1,67 +1,69 @@
-import base64
-import json
-import logging
 import os
-from flask import Flask, request
+import logging
+from flask import Flask, request, jsonify
+from werkzeug.utils import secure_filename
 
 from .processor import process_file
+from .sqlite_helper import init_db
 
 # Configure basic logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 app = Flask(__name__)
 
-@app.route('/', methods=['POST'])
-def receive_pubsub_message():
-    """Receives a Pub/Sub push notification."""
-    envelope = request.get_json()
-    if not envelope:
-        msg = 'No Pub/Sub message received'
-        logging.error(f'Bad Request: {msg}')
-        return f'Bad Request: {msg}', 400
+# Ensure uploads directory exists
+UPLOAD_FOLDER = os.path.join(os.getcwd(), 'uploads')
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 
-    if not isinstance(envelope, dict) or 'message' not in envelope:
-        msg = 'Invalid Pub/Sub message format'
-        logging.error(f'Bad Request: {msg}')
-        return f'Bad Request: {msg}', 400
+# Initialize SQLite database
+init_db()
 
-    pubsub_message = envelope['message']
+@app.route('/', methods=['GET'])
+def health_check():
+    """Health check endpoint for Render."""
+    return jsonify({
+        "status": "ok",
+        "message": "Render document pipeline active"
+    }), 200
 
-    # GCS notifications send metadata in attributes
-    attributes = pubsub_message.get('attributes', {})
-    event_type = attributes.get('eventType')
-    bucket_id = attributes.get('bucketId')
-    object_id = attributes.get('objectId')
-
-    # If it's a test message or missing GCS attributes, try to read from data (for local testing)
-    if not bucket_id or not object_id:
-        if isinstance(pubsub_message.get('data'), str):
-            try:
-                data = base64.b64decode(pubsub_message['data']).decode('utf-8').strip()
-                data_json = json.loads(data)
-                bucket_id = data_json.get('bucketId')
-                object_id = data_json.get('objectId')
-                event_type = data_json.get('eventType', 'OBJECT_FINALIZE')
-            except Exception as e:
-                logging.warning(f"Could not parse data as JSON: {e}")
-
-    if not bucket_id or not object_id:
-        msg = 'Missing bucketId or objectId in message attributes'
-        logging.error(msg)
-        return f'Bad Request: {msg}', 400
-
-    # Only process new or overwritten files
-    if event_type and event_type != 'OBJECT_FINALIZE':
-        logging.info(f"Ignoring event type {event_type} for {bucket_id}/{object_id}")
-        return '', 204
-
-    try:
-        process_file(bucket_id, object_id)
-        return '', 204
-    except Exception as e:
-        logging.error(f"Error processing file {object_id}: {e}")
-        # Return 500 so Pub/Sub will automatically retry the delivery
-        return f'Internal Server Error: {e}', 500
+@app.route('/upload', methods=['POST'])
+def upload_file():
+    """Handles file uploads and triggers processing."""
+    # check if the post request has the file part
+    if 'file' not in request.files:
+        logging.error('No file part in the request')
+        return jsonify({"error": "No file part in the request"}), 400
+        
+    file = request.files['file']
+    
+    # If the user does not select a file, the browser submits an
+    # empty file without a filename.
+    if file.filename == '':
+        logging.error('No selected file')
+        return jsonify({"error": "No selected file"}), 400
+        
+    if file:
+        filename = secure_filename(file.filename)
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        
+        try:
+            # Save file locally
+            file.save(filepath)
+            logging.info(f"Saved uploaded file to {filepath}")
+            
+            # Process the file and store metadata in SQLite
+            metadata = process_file(filepath, filename)
+            
+            return jsonify({
+                "status": "success",
+                "message": "File processed and metadata stored successfully.",
+                "metadata": metadata
+            }), 200
+            
+        except Exception as e:
+            logging.error(f"Error processing file {filename}: {e}")
+            return jsonify({"error": f"Internal Server Error: {str(e)}"}), 500
 
 if __name__ == '__main__':
     PORT = int(os.environ.get('PORT', 8080))
